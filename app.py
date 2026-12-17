@@ -347,8 +347,28 @@ fund_options = {
 selected_fund_label = st.sidebar.selectbox(
     "選擇欲分析之標的 (ETF股價 / 基金淨值)",
     options=list(fund_options.keys()),
-    index=0
+    index=None,
+    placeholder="請先選擇欲分析的基金或 ETF...",
+    key="selected_fund_label_box"
 )
+
+if selected_fund_label is None:
+    st.markdown("""
+    <div class="hero-container">
+        <div>
+            <span class="fund-badge" style="background-color: #0284c7;">台股精選基金與 ETF</span>
+            <span class="fund-badge" style="background-color: #16a34a;">選定標的後即時載入最新行情</span>
+            <h1 class="hero-title" style="margin-top: 10px;">📈 台股精選基金與 ETF 估值河流圖</h1>
+            <p class="hero-subtitle">
+                為加速程式啟動速度，進入系統時不會預先抓取全部標的資料。<br>
+                👉 請從左側 <b>「🎯 選擇分析標的」</b> 下拉選單選取您要分析的基金或 ETF，系統將立即為該標的抓取最新市場數據並繪製估值河流圖。
+            </p>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.info("👈 請先於左側「🎯 選擇分析標的」下拉選單點選要查看的標的（例如：安聯台灣科技基金、野村中小、00917、0055 等）。")
+    st.stop()
+
 selected_fund_key = fund_options[selected_fund_label]
 fund_info = SUPPORTED_FUNDS[selected_fund_key]
 
@@ -357,14 +377,14 @@ price_label = fund_info.get("price_label", "收盤股價" if is_etf else "基金
 price_short = fund_info.get("price_short", "股價" if is_etf else "淨值")
 price_code = "PRICE" if is_etf else "NAV"
 
-# Load Raw NAV / Price Data - Multi-target cache in session_state
+# Load Raw NAV / Price Data - Lazy per-target load + auto-refresh when stale
 if "funds_data" not in st.session_state:
     st.session_state["funds_data"] = {}
 
 if selected_fund_key not in st.session_state["funds_data"]:
-    with st.spinner(f"🔄 正在載入 {fund_info['name']} 歷史{price_label}數據..."):
+    with st.spinner(f"🔄 正在即時連線抓取 {fund_info['name']} 最新{price_label}數據..."):
         try:
-            df_raw = fetch_fund_nav_data(selected_fund_key, force_update=False)
+            df_raw = fetch_fund_nav_data(selected_fund_key, force_update=True, full_history=False)
             st.session_state["funds_data"][selected_fund_key] = df_raw
         except Exception as e:
             st.error(f"載入 {fund_info['name']} 數據失敗: {e}")

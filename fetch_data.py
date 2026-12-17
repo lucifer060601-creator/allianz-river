@@ -183,9 +183,69 @@ def generate_fallback_data(fund_key: str = "allianz_tech") -> pd.DataFrame:
     })
     return df
 
+def fetch_twse_recent_prices(stock_no: str) -> pd.DataFrame:
+    """Fetch official recent daily closing prices quickly via FinMind, falling back to TWSE if needed."""
+    records = []
+    now = datetime.now()
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    }
+
+    # 1. Fast primary official source: FinMind TaiwanStockPrice
+    start_fm = (now - timedelta(days=40)).strftime('%Y-%m-%d')
+    fm_url = f'https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id={stock_no}&start_date={start_fm}'
+    try:
+        res_fm = requests.get(fm_url, headers=headers, timeout=6)
+        if res_fm.status_code == 200:
+            for item in res_fm.json().get('data', []):
+                d_val = item.get('date')
+                c_val = item.get('close')
+                if d_val and c_val is not None and float(c_val) > 0:
+                    records.append({'Date': d_val, 'NAV': round(float(c_val), 2)})
+    except Exception as e:
+        print(f"[FinMind] Notice fetching {stock_no}: {e}")
+
+    # 2. Fallback to TWSE if FinMind returned nothing
+    if not records:
+        ym_list = [now.strftime('%Y%m')]
+        if now.day <= 5:
+            first_day = now.replace(day=1)
+            prev_m = first_day - timedelta(days=1)
+            ym_list.insert(0, prev_m.strftime('%Y%m'))
+
+        for ym in ym_list:
+            url = f'https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date={ym}01&stockNo={stock_no}&response=json'
+            try:
+                res = requests.get(url, headers=headers, timeout=5)
+                if res.status_code == 200:
+                    data = res.json()
+                    if data.get('stat') == 'OK' and 'data' in data:
+                        for row in data['data']:
+                            parts = row[0].split('/')
+                            yr = int(parts[0]) + 1911
+                            mo = int(parts[1])
+                            day = int(parts[2])
+                            dt_str = f'{yr:04d}-{mo:02d}-{day:02d}'
+                            c_str = str(row[6]).replace(',', '').strip()
+                            try:
+                                c_val = float(c_str)
+                                if c_val > 0:
+                                    records.append({'Date': dt_str, 'NAV': round(c_val, 2)})
+                            except ValueError:
+                                pass
+            except Exception as e:
+                print(f"[TWSE] Notice fetching {stock_no} for {ym}: {e}")
+
+    if records:
+        df_twse = pd.DataFrame(records)
+        df_twse['Date'] = pd.to_datetime(df_twse['Date'])
+        return df_twse.drop_duplicates(subset=['Date']).sort_values('Date').reset_index(drop=True)
+    return pd.DataFrame()
+
 def fetch_etf_stock_price(fund_key: str, force_update: bool = False, full_history: bool = False) -> pd.DataFrame:
     """
-    Fetch live daily stock price for Taiwan ETF from Yahoo Finance chart endpoint.
+    Fetch live daily stock price for Taiwan ETF from Yahoo Finance chart endpoint,
+    supplemented and verified by official TWSE (臺灣證券交易所) recent data.
     Caches to local CSV file and falls back to cached/synthetic data if network fails.
     By default (full_history=False), fetches recent 3 years for fast loading.
     """
@@ -245,6 +305,18 @@ def fetch_etf_stock_price(fund_key: str, force_update: bool = False, full_histor
                 except Exception:
                     pass
 
+            # 2. Complement with official TWSE data to repair missing days (e.g. Yahoo missing 10/15)
+            try:
+                stock_code = fund_info.get("fund_code", "")
+                df_twse = fetch_twse_recent_prices(stock_code)
+                if not df_twse.empty:
+                    # Update / append TWSE official closing prices (authoritative source)
+                    df = pd.concat([df, df_twse], ignore_index=True)
+                    df = df.drop_duplicates(subset=['Date'], keep='last')
+                    print(f"[Fetcher] Synced {len(df_twse)} official records from TWSE for {fund_info['name']}.")
+            except Exception as e:
+                print(f"[Fetcher] TWSE complement notice: {e}")
+
             df = df.drop_duplicates(subset=['Date']).sort_values('Date').reset_index(drop=True)
 
             # Save to cache CSV
@@ -261,6 +333,18 @@ def fetch_etf_stock_price(fund_key: str, force_update: bool = False, full_histor
         try:
             df = pd.read_csv(cache_path)
             df['Date'] = pd.to_datetime(df['Date'])
+            # Try to supplement with TWSE if Yahoo failed
+            try:
+                stock_code = fund_info.get("fund_code", "")
+                df_twse = fetch_twse_recent_prices(stock_code)
+                if not df_twse.empty:
+                    df = pd.concat([df, df_twse], ignore_index=True)
+                    df = df.drop_duplicates(subset=['Date'], keep='last')
+                    df_to_save = df.copy()
+                    df_to_save['Date'] = df_to_save['Date'].dt.strftime('%Y-%m-%d')
+                    df_to_save.to_csv(cache_path, index=False, encoding='utf-8-sig')
+            except Exception:
+                pass
             df = df.sort_values('Date').reset_index(drop=True)
             print(f"[Loader] Network failed, safely loaded {len(df)} records from existing cache for {fund_info['name']}.")
             return df
@@ -316,55 +400,63 @@ def fetch_fund_nav_data(fund_key: str = "allianz_tech", force_update: bool = Fal
         history_label = "近 3 年"
 
     end_dt_str = datetime.now().strftime("%Y-%m-%d")
-    nav_url = f"https://fund.bot.com.tw/w/bcd/tBCDNavList.djbcd?a={fund_info['fund_code']}&c={start_dt_str}&d={end_dt_str}"
-    
-    try:
-        print(f"[Fetcher] Requesting live NAV data for {fund_info['name']} ({fund_info['fund_code']}, {history_label})...")
-        res = requests.get(nav_url, headers=headers, timeout=12)
-        res.raise_for_status()
-        
-        raw_text = res.text.strip()
-        parts = raw_text.split(' ')
-        if len(parts) >= 2:
-            raw_dates = parts[0].split(',')
-            raw_navs = parts[1].split(',')
-            
-            records = []
-            for d_str, n_str in zip(raw_dates, raw_navs):
-                if len(d_str) == 8 and n_str:
-                    try:
-                        dt_val = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}"
-                        nav_val = float(n_str)
-                        records.append({"Date": dt_val, "NAV": nav_val})
-                    except ValueError:
-                        continue
-                        
-            if records:
-                df = pd.DataFrame(records)
-                df['Date'] = pd.to_datetime(df['Date'])
+    fund_endpoints = [
+        ("兆豐銀行 MoneyDJ", "https://fund.megabank.com.tw/w/bcd/tBCDNavList.djbcd"),
+        ("華南銀行 MoneyDJ", "https://fund.hncb.com.tw/w/bcd/tBCDNavList.djbcd"),
+        ("MoneyDJ 理財網", "https://www.moneydj.com/funddj/bcd/tBCDNavList.djbcd"),
+        ("臺灣銀行 MoneyDJ", "https://fund.bot.com.tw/w/bcd/tBCDNavList.djbcd"),
+    ]
+    req_timeout = 10 if full_history else 6
 
-                # Merge with existing older cache if updating 3y so full history isn't overwritten
-                if os.path.exists(cache_path) and not full_history:
-                    try:
-                        old_df = pd.read_csv(cache_path)
-                        old_df['Date'] = pd.to_datetime(old_df['Date'])
-                        min_new_date = df['Date'].min()
-                        older_records = old_df[old_df['Date'] < min_new_date]
-                        if not older_records.empty:
-                            df = pd.concat([older_records, df], ignore_index=True)
-                    except Exception:
-                        pass
+    for ep_name, base_url in fund_endpoints:
+        nav_url = f"{base_url}?a={fund_info['fund_code']}&c={start_dt_str}&d={end_dt_str}"
+        try:
+            print(f"[Fetcher] Requesting live NAV data for {fund_info['name']} ({fund_info['fund_code']}, {history_label}) via {ep_name}...")
+            res = requests.get(nav_url, headers=headers, timeout=req_timeout)
+            res.raise_for_status()
 
-                df = df.drop_duplicates(subset=['Date']).sort_values('Date').reset_index(drop=True)
-                
-                # Save to cache CSV
-                df_to_save = df.copy()
-                df_to_save['Date'] = df_to_save['Date'].dt.strftime('%Y-%m-%d')
-                df_to_save.to_csv(cache_path, index=False, encoding='utf-8-sig')
-                print(f"[Cache] Saved {len(df)} records to CSV cache for {fund_info['name']}.")
-                return df
-    except Exception as e:
-        print(f"[Fetcher] Network request error for {fund_info['name']}: {e}")
+            raw_text = res.text.strip()
+            parts = raw_text.split(' ')
+            if len(parts) >= 2 and parts[0]:
+                raw_dates = parts[0].split(',')
+                raw_navs = parts[1].split(',')
+
+                records = []
+                for d_str, n_str in zip(raw_dates, raw_navs):
+                    if len(d_str) == 8 and n_str:
+                        try:
+                            dt_val = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}"
+                            nav_val = float(n_str)
+                            records.append({"Date": dt_val, "NAV": nav_val})
+                        except ValueError:
+                            continue
+
+                if records:
+                    df = pd.DataFrame(records)
+                    df['Date'] = pd.to_datetime(df['Date'])
+
+                    # Merge with existing older cache so historical rows before start of response aren't lost
+                    if os.path.exists(cache_path):
+                        try:
+                            old_df = pd.read_csv(cache_path)
+                            old_df['Date'] = pd.to_datetime(old_df['Date'])
+                            min_new_date = df['Date'].min()
+                            older_records = old_df[old_df['Date'] < min_new_date]
+                            if not older_records.empty:
+                                df = pd.concat([older_records, df], ignore_index=True)
+                        except Exception:
+                            pass
+
+                    df = df.drop_duplicates(subset=['Date']).sort_values('Date').reset_index(drop=True)
+
+                    # Save to cache CSV
+                    df_to_save = df.copy()
+                    df_to_save['Date'] = df_to_save['Date'].dt.strftime('%Y-%m-%d')
+                    df_to_save.to_csv(cache_path, index=False, encoding='utf-8-sig')
+                    print(f"[Cache] Saved {len(df)} records to CSV cache for {fund_info['name']} (Latest: {df['Date'].max().strftime('%Y-%m-%d')}).")
+                    return df
+        except Exception as e:
+            print(f"[Fetcher] {ep_name} request error for {fund_info['name']}: {e}")
 
     # Fallback if network or parsing fails: keep existing CSV cache if present
     if os.path.exists(cache_path):
